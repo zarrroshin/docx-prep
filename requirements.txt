@@ -1,0 +1,21 @@
+# Core
+python-docx==1.2.0
+unstructured==0.18.21
+langchain==1.1.0
+langchain-community==0.1.11  # برای UnstructuredWordDocumentLoader
+
+# Conversion
+pypandoc==1.16.2
+
+# Dependencies for unstructured
+lxml==6.0.2
+Pillow==12.0.0
+beautifulsoup4==4.14.2
+requests==2.32.5
+tqdm==4.67.1
+
+# Optional: PDF support (unstructured)
+pdfminer.six==20221105
+
+# Optional: typing / helpers
+typing-extensions==4.15.0
