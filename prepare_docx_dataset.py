@@ -20,7 +20,8 @@ import os
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from functools import lru_cache
 import hashlib
-from threading import Lock
+from threading import Lock, Semaphore
+import threading
 import time
 
 # Default paths
@@ -41,6 +42,8 @@ _SOFFICE_PATH = None
 _OUTPUT_DIR_LOCK = Lock()
 _NAME_COUNTER = {}
 _DOCX_CACHE = {}  # Cache for docx validation
+# Semaphore to limit concurrent LibreOffice conversions (avoid overwhelming it)
+_SOFFICE_SEMAPHORE = None
 
 
 def get_soffice_path():
@@ -56,22 +59,26 @@ def get_soffice_path():
     return _SOFFICE_PATH
 
 
-def get_unique_output_path(output_dir: Path, filename: str) -> Path:
-    """Get a unique output path, handling name collisions efficiently."""
-    dest = output_dir / filename
-    if not dest.exists():
-        return dest
+def get_unique_output_path(output_dir: Path, filename: str, source_path: Path) -> Path:
+    """Get a unique output path using hash of source path to ensure uniqueness.
     
-    # Use hash-based approach for better performance
-    base = dest.stem
-    ext = dest.suffix
-    with _OUTPUT_DIR_LOCK:
-        if base not in _NAME_COUNTER:
-            _NAME_COUNTER[base] = 0
-        _NAME_COUNTER[base] += 1
-        counter = _NAME_COUNTER[base]
+    Always uses source_path hash to prevent collisions even with same filenames.
+    """
+    # Always use hash to ensure uniqueness - this prevents overwrites
+    path_hash = hashlib.md5(str(source_path.resolve()).encode()).hexdigest()[:8]
+    base = Path(filename).stem
+    ext = Path(filename).suffix
+    unique_filename = f"{base}_{path_hash}{ext}"
+    dest = output_dir / unique_filename
     
-    return output_dir / f"{base}_{counter}{ext}"
+    # Double-check for collision (should be extremely rare with hash)
+    if dest.exists():
+        # If collision, add additional hash component
+        path_hash2 = hashlib.md5(str(source_path.resolve()).encode() + b"_alt").hexdigest()[:8]
+        unique_filename = f"{base}_{path_hash}_{path_hash2}{ext}"
+        dest = output_dir / unique_filename
+    
+    return dest
 
 
 @lru_cache(maxsize=1000)
@@ -93,56 +100,144 @@ def is_real_docx(path: Path) -> bool:
     return is_real_docx_cached(str(path.resolve()))
 
 
-def convert_with_soffice(src: Path, out_dir: Path, soffice_path: str) -> Path:
-    """Convert src -> .docx using LibreOffice CLI. Returns converted Path on success."""
-    out_dir.mkdir(parents=True, exist_ok=True)
+def convert_with_soffice(src: Path, out_dir: Path, soffice_path: str, max_retries: int = 2) -> Path:
+    """Convert src -> .docx using LibreOffice CLI. Returns converted Path on success.
     
-    # Use predictable output name to avoid globbing
-    expected_output = out_dir / f"{src.stem}.docx"
+    Uses semaphore to limit concurrent conversions and includes retry logic.
+    """
+    # Acquire semaphore to limit concurrent LibreOffice processes
+    global _SOFFICE_SEMAPHORE
+    if _SOFFICE_SEMAPHORE:
+        _SOFFICE_SEMAPHORE.acquire()
     
-    # If output already exists and is valid, reuse it (skip conversion)
-    if expected_output.exists():
-        try:
-            if is_real_docx(expected_output):
-                return expected_output
-        except Exception:
-            pass
-    
-    # Use a unique temp directory per conversion to avoid conflicts
-    temp_conv_dir = out_dir / f".temp_{os.getpid()}_{hashlib.md5(str(src).encode()).hexdigest()[:8]}"
-    temp_conv_dir.mkdir(exist_ok=True)
-    
+    # Initialize temp_conv_dir outside try block for cleanup in finally
+    temp_conv_dir = None
     try:
-        cmd = [soffice_path, "--headless", "--convert-to", "docx", "--outdir", str(temp_conv_dir), str(src)]
-        proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=300)
-        if proc.returncode != 0:
-            raise RuntimeError(f"soffice failed (rc={proc.returncode}): {proc.stderr.strip() or proc.stdout.strip()}")
+        out_dir.mkdir(parents=True, exist_ok=True)
         
-        # Find the converted file
-        candidates = list(temp_conv_dir.glob("*.docx"))
-        if not candidates:
-            raise FileNotFoundError("no .docx produced by soffice")
+        # Use hash-based unique name to avoid collisions - always use full path hash
+        path_hash = hashlib.md5(str(src.resolve()).encode()).hexdigest()[:8]
+        expected_output = out_dir / f"{src.stem}_{path_hash}.docx"
         
-        # Prefer exact stem match
-        converted = None
-        for c in candidates:
-            if c.stem == src.stem:
-                converted = c
-                break
-        if not converted:
-            converted = candidates[0]
+        # If output already exists and is valid, reuse it (skip conversion)
+        if expected_output.exists():
+            try:
+                if is_real_docx(expected_output):
+                    return expected_output
+            except Exception:
+                pass
         
-        # Move to final location atomically
-        if converted != expected_output:
-            if expected_output.exists():
-                expected_output.unlink()
-            shutil.move(str(converted), str(expected_output))
+        # Use a unique temp directory per conversion to avoid conflicts
+        # Include thread ID and timestamp to ensure uniqueness
+        thread_id = threading.current_thread().ident
+        timestamp = int(time.time() * 1000000)  # microseconds
+        temp_conv_dir = out_dir / f".temp_{os.getpid()}_{thread_id}_{timestamp}_{path_hash}"
+        temp_conv_dir.mkdir(exist_ok=True)
         
-        return expected_output
+        last_error = None
+        for attempt in range(max_retries + 1):
+            try:
+                # Add increasing delay between retries to let LibreOffice recover
+                if attempt > 0:
+                    delay = 1.5 * attempt  # 1.5s, 3s (faster retries)
+                    time.sleep(delay)
+                    # Clean up any leftover temp files from previous attempt
+                    try:
+                        for f in temp_conv_dir.glob("*.docx"):
+                            f.unlink()
+                    except Exception:
+                        pass
+                
+                cmd = [soffice_path, "--headless", "--convert-to", "docx", "--outdir", str(temp_conv_dir), str(src)]
+                # Use shorter timeout - if file is too large, it will retry
+                # Most files should convert in 2-3 minutes max
+                proc = subprocess.run(
+                    cmd, 
+                    stdout=subprocess.PIPE, 
+                    stderr=subprocess.PIPE, 
+                    text=True, 
+                    timeout=180  # 3 minutes - much shorter to avoid hanging
+                )
+                
+                if proc.returncode != 0:
+                    error_msg = proc.stderr.strip() or proc.stdout.strip()
+                    # Some LibreOffice errors are recoverable
+                    if any(keyword in error_msg.lower() for keyword in ["locked", "busy", "already", "in use"]):
+                        if attempt < max_retries:
+                            last_error = RuntimeError(f"LibreOffice busy/locked, retrying... (attempt {attempt + 1}/{max_retries + 1})")
+                            continue
+                    raise RuntimeError(f"soffice failed (rc={proc.returncode}): {error_msg}")
+                
+                # Wait a moment for file system to sync (reduced to minimum)
+                time.sleep(0.1)
+                
+                # Find the converted file
+                candidates = list(temp_conv_dir.glob("*.docx"))
+                if not candidates:
+                    if attempt < max_retries:
+                        last_error = FileNotFoundError("no .docx produced by soffice, retrying...")
+                        continue
+                    raise FileNotFoundError("no .docx produced by soffice")
+                
+                # Prefer exact stem match
+                converted = None
+                for c in candidates:
+                    if c.stem == src.stem:
+                        converted = c
+                        break
+                if not converted:
+                    converted = candidates[0]
+                
+                # Validate the converted file
+                if not is_real_docx(converted):
+                    if attempt < max_retries:
+                        last_error = RuntimeError("Converted file is not valid docx, retrying...")
+                        try:
+                            converted.unlink()
+                        except Exception:
+                            pass
+                        continue
+                    raise RuntimeError("Converted file is not a valid docx")
+                
+                # Move to final location atomically
+                if converted != expected_output:
+                    if expected_output.exists():
+                        expected_output.unlink()
+                    shutil.move(str(converted), str(expected_output))
+                
+                return expected_output
+                
+            except subprocess.TimeoutExpired as e:
+                # Kill any hanging LibreOffice processes for this file
+                try:
+                    # Try to kill any soffice processes that might be hanging
+                    subprocess.run(["pkill", "-f", f"soffice.*{src.name}"], 
+                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=5)
+                except Exception:
+                    pass
+                if attempt < max_retries:
+                    last_error = TimeoutError(f"Conversion timeout (attempt {attempt + 1}/{max_retries + 1})")
+                    continue
+                raise TimeoutError("Conversion timeout after retries") from e
+            except Exception as e:
+                if attempt < max_retries:
+                    last_error = e
+                    continue
+                raise
+        
+        # If we get here, all retries failed
+        if last_error:
+            raise last_error
+        raise RuntimeError("Conversion failed after retries")
+        
     finally:
+        # Release semaphore
+        if _SOFFICE_SEMAPHORE:
+            _SOFFICE_SEMAPHORE.release()
+        
         # Cleanup temp directory
         try:
-            if temp_conv_dir.exists():
+            if temp_conv_dir and temp_conv_dir.exists():
                 shutil.rmtree(temp_conv_dir, ignore_errors=True)
         except Exception:
             pass
@@ -194,26 +289,46 @@ def process_single_file(file_path: Path, root: Path, output_dir: Path, soffice_p
         stat = file_path.stat()
         if stat.st_size == 0:
             return (rel_path, "corrupted", "")
-    except (OSError, PermissionError):
+        # Skip very large files (>100MB) as they might hang LibreOffice
+        if stat.st_size > 100 * 1024 * 1024:  # 100MB
+            print(f"Warning: {file_path.name} is very large ({stat.st_size / 1024 / 1024:.1f}MB), might take long...")
+    except (OSError, PermissionError) as e:
         return (rel_path, "corrupted", "")
     
     # Handle Word formats that need conversion
     if ext in WORD_FORMATS:
         try:
+            # Print which file is being converted for better visibility
+            print(f"Converting: {file_path.name}")
             converted = try_convert_doc_to_docx(file_path, output_dir, soffice_path)
             if is_real_docx(converted):
+                print(f"✓ Converted: {file_path.name}")
                 return (rel_path, "converted", str(converted.resolve()))
             else:
+                # File converted but validation failed - mark as corrupted
+                print(f"✗ Invalid conversion: {file_path.name}")
                 return (rel_path, "corrupted", "")
+        except (TimeoutError, subprocess.TimeoutExpired) as e:
+            # Timeout errors - file might be too large or LibreOffice is overloaded
+            # This is a conversion failure, not necessarily file corruption
+            return (rel_path, "corrupted", "")
+        except RuntimeError as e:
+            error_str = str(e).lower()
+            # Check if it's a LibreOffice conflict (busy/locked) vs actual file error
+            if any(keyword in error_str for keyword in ["busy", "locked", "in use", "already"]):
+                # LibreOffice conflict - conversion failure, not file corruption
+                return (rel_path, "corrupted", "")
+            # Other runtime errors might indicate file issues
+            return (rel_path, "corrupted", "")
         except Exception as e:
-            # Only print error for debugging, don't spam
+            # Other exceptions - could be file corruption or system issues
             return (rel_path, "corrupted", "")
     
     # Handle docx files - keep as-is
     elif ext == "docx":
         try:
             if is_real_docx(file_path):
-                dest = get_unique_output_path(output_dir, file_path.name)
+                dest = get_unique_output_path(output_dir, file_path.name, source_path=file_path)
                 # Only copy if destination doesn't exist or is different (skip if same)
                 if not dest.exists():
                     shutil.copy2(file_path, dest)
@@ -250,12 +365,19 @@ def process_archive_file(extracted_file: Path, archive_rel_path: str, extract_di
                 return (rel_path, "converted", str(converted.resolve()))
             else:
                 return (rel_path, "corrupted", "")
-        except Exception:
+        except (TimeoutError, subprocess.TimeoutExpired):
+            return (rel_path, "corrupted", "")
+        except RuntimeError as e:
+            error_str = str(e).lower()
+            if any(keyword in error_str for keyword in ["busy", "locked", "in use", "already"]):
+                return (rel_path, "corrupted", "")
+            return (rel_path, "corrupted", "")
+        except Exception as e:
             return (rel_path, "corrupted", "")
     elif file_ext == "docx":
         try:
             if is_real_docx(extracted_file):
-                dest = get_unique_output_path(output_dir, extracted_file.name)
+                dest = get_unique_output_path(output_dir, extracted_file.name, source_path=extracted_file)
                 # Only copy if needed
                 if not dest.exists():
                     shutil.copy2(extracted_file, dest)
@@ -329,9 +451,16 @@ def process(root: Path, output_dir: Path, report_csv: Path, max_workers: int = N
     
     # Determine optimal worker count
     if max_workers is None:
-        # Use more workers for I/O bound tasks, but cap to avoid overwhelming LibreOffice
-        # LibreOffice can handle multiple conversions, but too many can cause issues
-        max_workers = min(os.cpu_count() or 4, 8)  # Reduced cap to avoid overwhelming system
+        # Balance between parallelism and LibreOffice stability
+        # More workers = better for non-conversion tasks, but we limit actual conversions
+        # Reduce workers since we're limiting concurrent conversions anyway
+        max_workers = min(os.cpu_count() or 4, 4)  # Reduced to 4 to match semaphore better
+    
+    # Initialize semaphore to limit concurrent LibreOffice conversions
+    # Reduce to 2 to prevent LibreOffice from getting overwhelmed and hanging
+    # Too many concurrent conversions cause LibreOffice to hang or become unresponsive
+    global _SOFFICE_SEMAPHORE
+    _SOFFICE_SEMAPHORE = Semaphore(2)  # Reduced to 2 to prevent hangs
     
     # Collect all files first (optimized - use os.walk for better performance on large dirs)
     print("Scanning files...")
@@ -375,9 +504,9 @@ def process(root: Path, output_dir: Path, report_csv: Path, max_workers: int = N
                 last_print = 0
                 for future in as_completed(futures):
                     completed += 1
-                    # Print progress every 10% or every 100 files, whichever is more frequent
-                    should_print = (completed % max(10, len(files_to_process) // 10) == 0) or \
-                                  (completed - last_print >= 100) or \
+                    # Print progress more frequently for better feedback
+                    should_print = (completed % max(5, len(files_to_process) // 20) == 0) or \
+                                  (completed - last_print >= 50) or \
                                   (completed == len(files_to_process))
                     
                     if should_print:
