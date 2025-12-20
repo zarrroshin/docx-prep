@@ -17,6 +17,11 @@ import csv
 import sys
 import tempfile
 import os
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from functools import lru_cache
+import hashlib
+from threading import Lock
+import time
 
 # Default paths
 DEFAULT_OUTPUT_DIR = Path("output_docx")
@@ -31,99 +36,246 @@ SUPPORTED_FORMATS = {"doc", "DOC", "docx", "DOCX", "db", "pdf", "dwg", "xls"}
 # Archive formats
 ARCHIVE_FORMATS = {"zip", "ZIP", "rar", "RAR"}
 
+# Global cache for soffice path (set once at startup)
+_SOFFICE_PATH = None
+_OUTPUT_DIR_LOCK = Lock()
+_NAME_COUNTER = {}
+_DOCX_CACHE = {}  # Cache for docx validation
 
-def is_real_docx(path: Path) -> bool:
-    """Return True if file is a valid DOCX zip containing 'word/' folder."""
+
+def get_soffice_path():
+    """Get cached soffice path."""
+    global _SOFFICE_PATH
+    if _SOFFICE_PATH is None:
+        for name in ("soffice", "libreoffice"):
+            exe = shutil.which(name)
+            if exe:
+                _SOFFICE_PATH = exe
+                return _SOFFICE_PATH
+        raise RuntimeError("LibreOffice/soffice not found. Please install LibreOffice.")
+    return _SOFFICE_PATH
+
+
+def get_unique_output_path(output_dir: Path, filename: str) -> Path:
+    """Get a unique output path, handling name collisions efficiently."""
+    dest = output_dir / filename
+    if not dest.exists():
+        return dest
+    
+    # Use hash-based approach for better performance
+    base = dest.stem
+    ext = dest.suffix
+    with _OUTPUT_DIR_LOCK:
+        if base not in _NAME_COUNTER:
+            _NAME_COUNTER[base] = 0
+        _NAME_COUNTER[base] += 1
+        counter = _NAME_COUNTER[base]
+    
+    return output_dir / f"{base}_{counter}{ext}"
+
+
+@lru_cache(maxsize=1000)
+def is_real_docx_cached(path_str: str) -> bool:
+    """Cached version of is_real_docx for better performance."""
     try:
+        path = Path(path_str)
+        # Quick size check first
+        if not path.exists() or path.stat().st_size < 100:
+            return False
         with zipfile.ZipFile(path, "r") as z:
             return any(name.startswith("word/") for name in z.namelist())
     except Exception:
         return False
 
 
-def find_soffice_executable() -> str | None:
-    """Return full path to soffice/libreoffice executable if available in PATH."""
-    for name in ("soffice", "libreoffice"):
-        exe = shutil.which(name)
-        if exe:
-            return exe
-    return None
+def is_real_docx(path: Path) -> bool:
+    """Return True if file is a valid DOCX zip containing 'word/' folder."""
+    return is_real_docx_cached(str(path.resolve()))
 
 
 def convert_with_soffice(src: Path, out_dir: Path, soffice_path: str) -> Path:
     """Convert src -> .docx using LibreOffice CLI. Returns converted Path on success."""
     out_dir.mkdir(parents=True, exist_ok=True)
-    cmd = [soffice_path, "--headless", "--convert-to", "docx", "--outdir", str(out_dir), str(src)]
-    proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=300)
-    if proc.returncode != 0:
-        raise RuntimeError(f"soffice failed (rc={proc.returncode}): {proc.stderr.strip() or proc.stdout.strip()}")
-    # find converted file(s) with same stem and .docx
-    candidates = list(out_dir.glob(src.stem + "*.docx"))
-    if not candidates:
-        # find any .docx in out_dir that is newer than now- small heuristic
-        candidates = list(out_dir.glob("*.docx"))
-        if not candidates:
-            raise FileNotFoundError("no .docx produced by soffice")
-    # prefer exact stem match if exists
-    for c in candidates:
-        if c.stem == src.stem:
-            return c
-    return candidates[0]
-
-
-def try_convert_doc_to_docx(src: Path, out_dir: Path) -> Path:
-    """Try to convert .doc/.DOC file to .docx using LibreOffice."""
-    soffice = find_soffice_executable()
-    if not soffice:
-        raise RuntimeError("LibreOffice/soffice not found. Please install LibreOffice.")
+    
+    # Use predictable output name to avoid globbing
+    expected_output = out_dir / f"{src.stem}.docx"
+    
+    # If output already exists and is valid, reuse it (skip conversion)
+    if expected_output.exists():
+        try:
+            if is_real_docx(expected_output):
+                return expected_output
+        except Exception:
+            pass
+    
+    # Use a unique temp directory per conversion to avoid conflicts
+    temp_conv_dir = out_dir / f".temp_{os.getpid()}_{hashlib.md5(str(src).encode()).hexdigest()[:8]}"
+    temp_conv_dir.mkdir(exist_ok=True)
     
     try:
-        print(f"Converting {src.name} to docx...")
-        return convert_with_soffice(src, out_dir, soffice)
-    except Exception as e:
-        raise RuntimeError(f"Conversion failed for {src.name}: {e}")
+        cmd = [soffice_path, "--headless", "--convert-to", "docx", "--outdir", str(temp_conv_dir), str(src)]
+        proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=300)
+        if proc.returncode != 0:
+            raise RuntimeError(f"soffice failed (rc={proc.returncode}): {proc.stderr.strip() or proc.stdout.strip()}")
+        
+        # Find the converted file
+        candidates = list(temp_conv_dir.glob("*.docx"))
+        if not candidates:
+            raise FileNotFoundError("no .docx produced by soffice")
+        
+        # Prefer exact stem match
+        converted = None
+        for c in candidates:
+            if c.stem == src.stem:
+                converted = c
+                break
+        if not converted:
+            converted = candidates[0]
+        
+        # Move to final location atomically
+        if converted != expected_output:
+            if expected_output.exists():
+                expected_output.unlink()
+            shutil.move(str(converted), str(expected_output))
+        
+        return expected_output
+    finally:
+        # Cleanup temp directory
+        try:
+            if temp_conv_dir.exists():
+                shutil.rmtree(temp_conv_dir, ignore_errors=True)
+        except Exception:
+            pass
+
+
+def try_convert_doc_to_docx(src: Path, out_dir: Path, soffice_path: str) -> Path:
+    """Try to convert .doc/.DOC file to .docx using LibreOffice."""
+    return convert_with_soffice(src, out_dir, soffice_path)
 
 
 def extract_zip(archive_path: Path, extract_dir: Path) -> list[Path]:
     """Extract zip file and return list of extracted file paths."""
-    try:
-        extract_dir.mkdir(parents=True, exist_ok=True)
-        with zipfile.ZipFile(archive_path, "r") as z:
-            z.extractall(extract_dir)
-            return list(extract_dir.rglob("*"))
-    except Exception as e:
-        raise RuntimeError(f"Failed to extract zip: {e}")
+    extract_dir.mkdir(parents=True, exist_ok=True)
+    extracted_files = []
+    with zipfile.ZipFile(archive_path, "r") as z:
+        # Extract and collect file paths in one pass
+        for member in z.namelist():
+            z.extract(member, extract_dir)
+            file_path = extract_dir / member
+            if file_path.is_file():
+                extracted_files.append(file_path)
+    return extracted_files
 
 
 def extract_rar(archive_path: Path, extract_dir: Path) -> list[Path]:
     """Extract rar file using unrar command and return list of extracted file paths."""
+    extract_dir.mkdir(parents=True, exist_ok=True)
+    unrar_cmd = shutil.which("unrar") or shutil.which("rar")
+    if not unrar_cmd:
+        raise RuntimeError("unrar or rar command not found. Please install unrar.")
+    
+    cmd = [unrar_cmd, "x", "-y", str(archive_path), str(extract_dir)]
+    proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=300)
+    if proc.returncode != 0:
+        raise RuntimeError(f"unrar failed (rc={proc.returncode}): {proc.stderr.strip() or proc.stdout.strip()}")
+    
+    return [f for f in extract_dir.rglob("*") if f.is_file()]
+
+
+def process_single_file(file_path: Path, root: Path, output_dir: Path, soffice_path: str):
+    """Process a single file. Designed for parallel execution."""
+    rel_path = str(file_path.relative_to(root))
+    ext = file_path.suffix.lower().lstrip(".")
+    
+    # Quick check if file is corrupted (fast path)
     try:
-        extract_dir.mkdir(parents=True, exist_ok=True)
-        # Try unrar command
-        unrar_cmd = shutil.which("unrar")
-        if not unrar_cmd:
-            # Try rar command
-            unrar_cmd = shutil.which("rar")
-            if not unrar_cmd:
-                raise RuntimeError("unrar or rar command not found. Please install unrar.")
-        
-        cmd = [unrar_cmd, "x", "-y", str(archive_path), str(extract_dir)]
-        proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=300)
-        if proc.returncode != 0:
-            raise RuntimeError(f"unrar failed (rc={proc.returncode}): {proc.stderr.strip() or proc.stdout.strip()}")
-        
-        return list(extract_dir.rglob("*"))
-    except Exception as e:
-        raise RuntimeError(f"Failed to extract rar: {e}")
+        if not file_path.exists():
+            return (rel_path, "corrupted", "")
+        stat = file_path.stat()
+        if stat.st_size == 0:
+            return (rel_path, "corrupted", "")
+    except (OSError, PermissionError):
+        return (rel_path, "corrupted", "")
+    
+    # Handle Word formats that need conversion
+    if ext in WORD_FORMATS:
+        try:
+            converted = try_convert_doc_to_docx(file_path, output_dir, soffice_path)
+            if is_real_docx(converted):
+                return (rel_path, "converted", str(converted.resolve()))
+            else:
+                return (rel_path, "corrupted", "")
+        except Exception as e:
+            # Only print error for debugging, don't spam
+            return (rel_path, "corrupted", "")
+    
+    # Handle docx files - keep as-is
+    elif ext == "docx":
+        try:
+            if is_real_docx(file_path):
+                dest = get_unique_output_path(output_dir, file_path.name)
+                # Only copy if destination doesn't exist or is different (skip if same)
+                if not dest.exists():
+                    shutil.copy2(file_path, dest)
+                elif dest.stat().st_size != stat.st_size or dest.stat().st_mtime < stat.st_mtime:
+                    shutil.copy2(file_path, dest)
+                return (rel_path, "not converted", str(dest.resolve()))
+            else:
+                return (rel_path, "corrupted", "")
+        except Exception:
+            return (rel_path, "corrupted", "")
+    
+    # Handle other file formats - not converted
+    else:
+        return (rel_path, "not converted", "")
 
 
-def process_archive(archive_path: Path, root: Path, output_dir: Path, temp_dir: Path) -> list[tuple[str, str, str]]:
+def process_archive_file(extracted_file: Path, archive_rel_path: str, extract_dir: Path, output_dir: Path, soffice_path: str):
+    """Process a single file from an archive. Designed for parallel execution."""
+    file_ext = extracted_file.suffix.lower().lstrip(".")
+    rel_path = f"{archive_rel_path}/{extracted_file.relative_to(extract_dir)}"
+    
+    # Quick size check
+    try:
+        if not extracted_file.exists() or extracted_file.stat().st_size == 0:
+            return (rel_path, "corrupted", "")
+    except Exception:
+        return (rel_path, "corrupted", "")
+    
+    # Process based on file type
+    if file_ext in WORD_FORMATS:
+        try:
+            converted = try_convert_doc_to_docx(extracted_file, output_dir, soffice_path)
+            if is_real_docx(converted):
+                return (rel_path, "converted", str(converted.resolve()))
+            else:
+                return (rel_path, "corrupted", "")
+        except Exception:
+            return (rel_path, "corrupted", "")
+    elif file_ext == "docx":
+        try:
+            if is_real_docx(extracted_file):
+                dest = get_unique_output_path(output_dir, extracted_file.name)
+                # Only copy if needed
+                if not dest.exists():
+                    shutil.copy2(extracted_file, dest)
+                return (rel_path, "not converted", str(dest.resolve()))
+            else:
+                return (rel_path, "corrupted", "")
+        except Exception:
+            return (rel_path, "corrupted", "")
+    else:
+        return (rel_path, "not converted", "")
+
+
+def process_archive(archive_path: Path, root: Path, output_dir: Path, temp_dir: Path, soffice_path: str, max_workers: int = 4) -> list[tuple[str, str, str]]:
     """Process archive file (zip/rar) and return list of (original_path, status, converted_path) tuples."""
     rows = []
     ext = archive_path.suffix.lower().lstrip(".")
+    archive_rel_path = str(archive_path.relative_to(root))
     
     # Create temporary extraction directory
-    extract_dir = temp_dir / f"extract_{archive_path.stem}"
+    extract_dir = temp_dir / f"extract_{archive_path.stem}_{hashlib.md5(str(archive_path).encode()).hexdigest()[:8]}"
     
     try:
         # Extract archive
@@ -132,60 +284,25 @@ def process_archive(archive_path: Path, root: Path, output_dir: Path, temp_dir: 
         elif ext == "rar":
             extracted_files = extract_rar(archive_path, extract_dir)
         else:
-            rows.append((str(archive_path.relative_to(root)), "corrupted", ""))
-            return rows
-        
-        # Filter out directories
-        extracted_files = [f for f in extracted_files if f.is_file()]
+            return [(archive_rel_path, "corrupted", "")]
         
         if not extracted_files:
-            rows.append((str(archive_path.relative_to(root)), "corrupted", ""))
-            return rows
+            return [(archive_rel_path, "corrupted", "")]
         
-        # Process each extracted file
-        for extracted_file in extracted_files:
-            file_ext = extracted_file.suffix.lower().lstrip(".")
-            rel_path = f"{archive_path.relative_to(root)}/{extracted_file.relative_to(extract_dir)}"
-            
-            # Process based on file type
-            if file_ext in WORD_FORMATS:
-                # Convert doc/DOC to docx
+        # Process files in parallel
+        with ThreadPoolExecutor(max_workers=max_workers) as executor:
+            futures = {executor.submit(process_archive_file, f, archive_rel_path, extract_dir, output_dir, soffice_path): f 
+                      for f in extracted_files}
+            for future in as_completed(futures):
                 try:
-                    converted = try_convert_doc_to_docx(extracted_file, output_dir)
-                    if is_real_docx(converted):
-                        rows.append((rel_path, "converted", str(converted.resolve())))
-                    else:
-                        rows.append((rel_path, "corrupted", ""))
+                    rows.append(future.result())
                 except Exception as e:
-                    print(f"Error converting {extracted_file.name}: {e}")
-                    rows.append((rel_path, "corrupted", ""))
-            elif file_ext == "docx":
-                # Keep docx as-is
-                try:
-                    if is_real_docx(extracted_file):
-                        # Copy to output directory
-                        dest = output_dir / extracted_file.name
-                        if dest.exists():
-                            # Handle name collision
-                            base = dest.stem
-                            i = 1
-                            while dest.exists():
-                                dest = output_dir / f"{base}_{i}.docx"
-                                i += 1
-                        shutil.copy2(extracted_file, dest)
-                        rows.append((rel_path, "not converted", str(dest.resolve())))
-                    else:
-                        rows.append((rel_path, "corrupted", ""))
-                except Exception as e:
-                    print(f"Error processing docx {extracted_file.name}: {e}")
-                    rows.append((rel_path, "corrupted", ""))
-            else:
-                # Other file types - not converted
-                rows.append((rel_path, "not converted", ""))
+                    print(f"Error processing file from archive: {e}")
+                    rows.append((archive_rel_path, "corrupted", ""))
         
     except Exception as e:
         print(f"Error processing archive {archive_path.name}: {e}")
-        rows.append((str(archive_path.relative_to(root)), "corrupted", ""))
+        return [(archive_rel_path, "corrupted", "")]
     finally:
         # Cleanup extraction directory
         try:
@@ -197,88 +314,97 @@ def process_archive(archive_path: Path, root: Path, output_dir: Path, temp_dir: 
     return rows
 
 
-def process_file(file_path: Path, root: Path, output_dir: Path) -> tuple[str, str, str]:
-    """Process a single file and return (original_path, status, converted_path) tuple."""
-    rel_path = str(file_path.relative_to(root))
-    ext = file_path.suffix.lower().lstrip(".")
-    
-    # Check if file is corrupted (can't be read)
-    try:
-        if not file_path.exists() or file_path.stat().st_size == 0:
-            return (rel_path, "corrupted", "")
-    except Exception:
-        return (rel_path, "corrupted", "")
-    
-    # Handle Word formats that need conversion
-    if ext in WORD_FORMATS:
-        try:
-            converted = try_convert_doc_to_docx(file_path, output_dir)
-            if is_real_docx(converted):
-                return (rel_path, "converted", str(converted.resolve()))
-            else:
-                return (rel_path, "corrupted", "")
-        except Exception as e:
-            print(f"Error converting {file_path.name}: {e}")
-            return (rel_path, "corrupted", "")
-    
-    # Handle docx files - keep as-is
-    elif ext == "docx":
-        try:
-            if is_real_docx(file_path):
-                # Copy to output directory
-                dest = output_dir / file_path.name
-                if dest.exists():
-                    # Handle name collision
-                    base = dest.stem
-                    i = 1
-                    while dest.exists():
-                        dest = output_dir / f"{base}_{i}.docx"
-                        i += 1
-                shutil.copy2(file_path, dest)
-                return (rel_path, "not converted", str(dest.resolve()))
-            else:
-                return (rel_path, "corrupted", "")
-        except Exception as e:
-            print(f"Error processing docx {file_path.name}: {e}")
-            return (rel_path, "corrupted", "")
-    
-    # Handle other file formats - not converted
-    else:
-        return (rel_path, "not converted", "")
-
-
-def process(root: Path, output_dir: Path, report_csv: Path):
+def process(root: Path, output_dir: Path, report_csv: Path, max_workers: int = None):
     """Process all files in root directory and generate CSV report."""
     rows = []
     root = root.resolve()
     output_dir.mkdir(parents=True, exist_ok=True)
     
-    # Create temporary directory for archive extraction
-    with tempfile.TemporaryDirectory() as temp_dir:
-        temp_path = Path(temp_dir)
-        
-        for file_path in root.rglob("*"):
-            if file_path.is_dir():
-                continue
-            
+    # Get soffice path once
+    try:
+        soffice_path = get_soffice_path()
+    except RuntimeError as e:
+        print(f"Error: {e}")
+        sys.exit(1)
+    
+    # Determine optimal worker count
+    if max_workers is None:
+        # Use more workers for I/O bound tasks, but cap to avoid overwhelming LibreOffice
+        # LibreOffice can handle multiple conversions, but too many can cause issues
+        max_workers = min(os.cpu_count() or 4, 8)  # Reduced cap to avoid overwhelming system
+    
+    # Collect all files first (optimized - use os.walk for better performance on large dirs)
+    print("Scanning files...")
+    start_scan = time.time()
+    
+    files_to_process = []
+    archives_to_process = []
+    
+    # Use os.walk for better performance on large directories
+    for dirpath, dirnames, filenames in os.walk(root):
+        dir_path = Path(dirpath)
+        for filename in filenames:
+            file_path = dir_path / filename
             ext = file_path.suffix.lower().lstrip(".")
             
             # Skip files without extension or unsupported formats
             if ext == "" or (ext not in SUPPORTED_FORMATS and ext not in ARCHIVE_FORMATS):
                 continue
             
-            # Handle archive files
             if ext in ARCHIVE_FORMATS:
-                print(f"Processing archive: {file_path.name}")
-                archive_rows = process_archive(file_path, root, output_dir, temp_path)
-                rows.extend(archive_rows)
+                archives_to_process.append(file_path)
             else:
-                # Handle regular files
-                print(f"Processing file: {file_path.name}")
-                row = process_file(file_path, root, output_dir)
-                rows.append(row)
+                files_to_process.append(file_path)
+    
+    scan_time = time.time() - start_scan
+    print(f"Found {len(files_to_process)} files and {len(archives_to_process)} archives in {scan_time:.1f}s.")
+    
+    # Create temporary directory for archive extraction
+    with tempfile.TemporaryDirectory() as temp_dir:
+        temp_path = Path(temp_dir)
+        
+        # Process regular files in parallel
+        if files_to_process:
+            print(f"Processing {len(files_to_process)} files with {max_workers} workers...")
+            start_time = time.time()
+            
+            with ThreadPoolExecutor(max_workers=max_workers) as executor:
+                futures = {executor.submit(process_single_file, f, root, output_dir, soffice_path): f 
+                          for f in files_to_process}
+                completed = 0
+                last_print = 0
+                for future in as_completed(futures):
+                    completed += 1
+                    # Print progress every 10% or every 100 files, whichever is more frequent
+                    should_print = (completed % max(10, len(files_to_process) // 10) == 0) or \
+                                  (completed - last_print >= 100) or \
+                                  (completed == len(files_to_process))
+                    
+                    if should_print:
+                        elapsed = time.time() - start_time
+                        rate = completed / elapsed if elapsed > 0 else 0
+                        remaining = len(files_to_process) - completed
+                        eta = remaining / rate if rate > 0 else 0
+                        print(f"Processed {completed}/{len(files_to_process)} files "
+                              f"({rate:.1f} files/sec, ~{eta:.0f}s remaining)...")
+                        last_print = completed
+                    
+                    try:
+                        rows.append(future.result())
+                    except Exception as e:
+                        file_path = futures[future]
+                        rows.append((str(file_path.relative_to(root)), "corrupted", ""))
+        
+        # Process archives (sequentially to avoid conflicts, but files inside in parallel)
+        if archives_to_process:
+            print(f"Processing {len(archives_to_process)} archives...")
+            for i, archive_path in enumerate(archives_to_process, 1):
+                print(f"Processing archive {i}/{len(archives_to_process)}: {archive_path.name}")
+                archive_rows = process_archive(archive_path, root, output_dir, temp_path, soffice_path, max_workers)
+                rows.extend(archive_rows)
     
     # Write CSV report
+    print("Writing report...")
     report_csv.parent.mkdir(parents=True, exist_ok=True)
     with open(report_csv, "w", newline="", encoding="utf-8") as f:
         writer = csv.writer(f)
@@ -299,6 +425,8 @@ def main():
                        help="Folder to store converted docx files")
     parser.add_argument("--report", type=Path, default=DEFAULT_REPORT, 
                        help="CSV report path")
+    parser.add_argument("--workers", type=int, default=None,
+                       help="Number of parallel workers (default: auto-detect)")
     args = parser.parse_args()
     
     if not args.root.exists():
@@ -306,7 +434,7 @@ def main():
         sys.exit(1)
     
     # Run processing
-    process(args.root, args.output_dir, args.report)
+    process(args.root, args.output_dir, args.report, max_workers=args.workers)
 
 
 if __name__ == "__main__":
