@@ -1,42 +1,48 @@
-# DOCX Converter & Validator
+# docx-prep
 
-This Python script recursively scans a folder for Word documents and other supported formats, validates `.docx` files, converts other formats to `.docx` (using LibreOffice or pypandoc), and generates a CSV report.
+Turns a messy folder of documents into a clean .docx dataset, with a report of what was kept, converted or rejected.
+
+<!-- Add a screenshot: docs/report.png showing a few rows of the CSV report -->
 
 ## Features
 
-- Validate real `.docx` files
-- Convert `.doc`, `.DOC`, `.odt`, `.rtf`, `.pdf`, `.txt`, `.md`, `.html` to `.docx`
-- Preserve document structure and tables
-- Extract images and page breaks
-- Generate a detailed CSV report
+- Recursively scans a folder and validates real .docx files
+- Converts .doc, .odt, .rtf, .pdf, .txt, .md and .html to .docx with LibreOffice, or pandoc as an option
+- Keeps document structure, tables, images and page breaks
+- Writes a CSV report for every file
 
-## Requirements
+## Tech stack
 
-- Python 3.10+
-- LibreOffice installed and available in PATH (`soffice`)
-- Optional: `pypandoc` and `pandoc` for additional format support
+Python 3.10+ · LibreOffice (`soffice`) · pypandoc / pandoc (optional)
 
-## Installation
+## Run it
 
 ```bash
-git clone https://github.com/yourusername/docx-converter.git
-cd docx-converter
-python -m venv venv
-source venv/bin/activate      # Linux/macOS
-venv\Scripts\activate         # Windows
+git clone https://github.com/zarrroshin/docx-prep.git
+cd docx-prep
+python -m venv venv && source venv/bin/activate
 pip install -r requirements.txt
 
-
-
-python prepare_docx_dataset.py /path/to/input_folder \
-    --out-valid /path/to/valid_docx \
-    --out-converted /path/to/converted_docx \
-    --report /path/to/conversion_report.csv \
-    [--keep-converted] [--no-soffice]
-
-
-
 python prepare_docx_dataset.py ./my_docs \
-    --out-valid ./valid_docx \
-    --out-converted ./converted_docx \
-    --report ./report.csv
+  --out-valid ./valid_docx \
+  --out-converted ./converted_docx \
+  --report ./report.csv
+```
+
+Flags: `--keep-converted`, `--no-soffice`.
+
+## Key decisions
+
+- Validate before converting, so real .docx files are never rewritten.
+- LibreOffice first because it keeps layout and tables best; pandoc is optional for text formats.
+- Every file gets a report row, including failures, so nothing is silently dropped from the dataset.
+
+## Tests
+
+Tests live in `tests/`.
+
+## Roadmap
+
+- Parallel conversion for large folders
+- Docker image with LibreOffice preinstalled
+- Optional text extraction to JSONL for LLM training or RAG
